@@ -100,6 +100,9 @@ object Native {
 
     external fun delete(session: Long, index: Int)
 
+    /** Moves entry `from` to place `to` of the list (the vault file's order) and saves once. */
+    external fun move(session: Long, from: Int, to: Int)
+
     // ---- sync (stage 3); `root` is the app's files folder ----
 
     /** Checks and stores the sync settings; throws with the bad field's text. */

@@ -158,6 +158,7 @@ unsafe extern "system" {
     pub fn EnableWindow(h: Hwnd, enable: i32) -> i32;
     pub fn SetFocus(h: Hwnd) -> Hwnd;
     pub fn GetFocus() -> Hwnd;
+    pub fn GetKeyState(key: i32) -> i16;
     pub fn GetParent(h: Hwnd) -> Hwnd;
     pub fn IsWindow(h: Hwnd) -> i32;
     pub fn GetClientRect(h: Hwnd, r: *mut Rect) -> i32;

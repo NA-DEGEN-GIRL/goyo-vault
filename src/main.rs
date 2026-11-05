@@ -92,6 +92,11 @@ const CONFIRM: i32 = 204;
 const DEST: i32 = 206;
 const CURRENT_PASS: i32 = 207;
 const LIST: i32 = 210;
+/// The vault list's search box: its text filters the list by title and
+/// kind. It lives only in memory and in this control (see App::search).
+const SEARCH: i32 = 218;
+const SEARCH_LABEL: &str = "이름 검색 · Ctrl+F";
+const SEARCH_NO_ORDER: &str = "검색 중에는 순서를 바꿀 수 없습니다. Esc로 검색을 지우세요.";
 const TITLE: i32 = 211;
 const KIND: i32 = 212;
 const SECRET: i32 = 213;
@@ -305,6 +310,12 @@ struct App {
     session: Option<Session>,
     provision: Option<Provision>,
     selected: Option<usize>,
+    /// What the vault list's search box holds, so a rebuild keeps it. Never
+    /// saved; a lock wipes it.
+    search: Zeroizing<String>,
+    /// The entry index of each row the vault list shows (all of them, or
+    /// the search's matches).
+    rows: Vec<usize>,
     editing: Option<usize>,
     /// Folder of the executable; default home of new and restored vaults.
     home_dir: PathBuf,
@@ -720,6 +731,8 @@ impl App {
             session: None,
             provision: None,
             selected: None,
+            search: Zeroizing::new(String::new()),
+            rows: vec![],
             editing: None,
             vault_path: base.join("vault.goyo"),
             key_path: base.join("vault.goyokey"),
@@ -933,7 +946,7 @@ impl App {
                 0xc5,
                 if matches!(id, PASS | CONFIRM | CURRENT_PASS) {
                     1024
-                } else if id == TITLE {
+                } else if matches!(id, TITLE | SEARCH) {
                     256
                 } else if matches!(id, KIND | OTP_ISSUER | OTP_ACCOUNT) {
                     64
@@ -1400,6 +1413,9 @@ impl App {
             .flatten()
             .filter(|c| !c.is_empty());
         self.told = self.told.wrapping_add(1);
+        // Typing in the search box goes on across a rebuild (a merge).
+        let search = self.handle(SEARCH);
+        let searching = search != 0 && unsafe { GetFocus() } == search;
         self.clear_controls();
         self.input_failed = false;
         match self.screen {
@@ -1450,6 +1466,14 @@ impl App {
             self.button(id, name, x + 2 + i as i32 * 73, y + 2, 71, 32, variant);
         }
         self.theme_scrollbars();
+        let search = self.handle(SEARCH);
+        if searching && search != 0 {
+            let end = self.search.encode_utf16().count();
+            unsafe {
+                SetFocus(search);
+                SendMessageW(search, 0xb1, end, end as isize); // EM_SETSEL
+            }
+        }
         #[cfg(feature = "security-key")]
         if let Some(code) = code
             && self.handle(keys_ui::GATE_CODE) != 0
@@ -1695,21 +1719,25 @@ impl App {
             0,
         );
         self.button(NEW, "+ 새 항목", 196, 82, 104, 34, theme::SECONDARY);
+        // The search box: an edit like the others (no outside reads, no
+        // IME learning), its text kept only in `search`.
+        let search = self.search.clone();
+        self.field(SEARCH, SEARCH_LABEL, &search, 40, 124, 260, false);
         // Owner-drawn fixed rows (0x10 | 0x40) inside a painted frame.
         let list = self.ctrl(
             LIST,
             "LISTBOX",
             "",
             46,
-            130,
+            202,
             248,
-            488,
+            416,
             0x10000 | 0x200000 | 1 | 0x100 | 0x10 | 0x40,
         );
         self.frames.push((
             Rect {
                 left: 40,
-                top: 124,
+                top: 196,
                 right: 300,
                 bottom: 624,
             },
@@ -1725,23 +1753,7 @@ impl App {
         unsafe {
             SendMessageW(list, 0x1a0, 0, self.px(40) as isize);
         }
-        if let Some(session) = self.session.as_ref() {
-            for entry in &session.entries {
-                let label = secret_wide(&entry.title);
-                unsafe {
-                    let i = SendMessageW(list, 0x180, 0, label.as_ptr() as isize);
-                    // LB_SETITEMDATA: the row's OTP mark (theme::draw_row).
-                    if i >= 0 && entry.has_otp() {
-                        SendMessageW(list, 0x19a, i as usize, theme::ROW_OTP);
-                    }
-                }
-            }
-            if let Some(i) = self.selected.filter(|i| *i < session.entries.len()) {
-                unsafe {
-                    SendMessageW(list, 0x186, i, 0);
-                }
-            }
-        }
+        self.fill_list();
         // Detail card actions; shown only while an entry is selected.
         self.button(EDIT, "수정", 676, 104, 64, 32, theme::GHOST);
         self.button(DELETE, "삭제", 748, 104, 64, 32, theme::DANGER_GHOST);
@@ -1797,6 +1809,76 @@ impl App {
         unsafe {
             SetFocus(list);
         }
+    }
+    /// Fills the vault list with the entries the search matches, in the
+    /// file's order. `rows` maps each row to its entry; a selection the
+    /// search hides is dropped with its detail.
+    fn fill_list(&mut self) {
+        self.rows = self.session.as_ref().map_or_else(Vec::new, |s| {
+            (0..s.entries.len())
+                .filter(|&i| matches_search(&s.entries[i], &self.search))
+                .collect()
+        });
+        if self.selected.is_some_and(|i| !self.rows.contains(&i)) {
+            self.selected = None;
+            self.reveal_until = None;
+            self.qr = None;
+            self.page = 0;
+            self.reset_copy();
+        }
+        let list = self.handle(LIST);
+        unsafe {
+            SendMessageW(list, 0x184, 0, 0); // LB_RESETCONTENT
+        }
+        if let Some(session) = self.session.as_ref() {
+            for entry in self.rows.iter().map(|&i| &session.entries[i]) {
+                let label = secret_wide(&entry.title);
+                unsafe {
+                    let i = SendMessageW(list, 0x180, 0, label.as_ptr() as isize);
+                    // LB_SETITEMDATA: the row's OTP mark (theme::draw_row).
+                    if i >= 0 && entry.has_otp() {
+                        SendMessageW(list, 0x19a, i as usize, theme::ROW_OTP);
+                    }
+                }
+            }
+            if let Some(row) = self
+                .selected
+                .and_then(|i| self.rows.iter().position(|&r| r == i))
+            {
+                unsafe {
+                    SendMessageW(list, 0x186, row, 0);
+                }
+            }
+        }
+    }
+    /// Moves the entry of list row `from` to row `to` (a drop, or
+    /// Alt+Up/Down) and saves once, like an edit. Not while a search
+    /// filters the list: its rows are not the file's order.
+    fn reorder(&mut self, from: usize, to: usize) -> crypto::Result<()> {
+        if !self.allows(LIST) || self.closing || from == to {
+            return Ok(());
+        }
+        if !self.search.is_empty() {
+            return Err(SEARCH_NO_ORDER);
+        }
+        check_environment(self.hwnd)?;
+        self.activity = Instant::now();
+        let s = self.session.as_mut().ok_or("금고가 잠겼습니다.")?;
+        s.move_entry(from, to)?;
+        self.sync_badge = s.badge();
+        self.selected = Some(to);
+        self.reveal_until = None;
+        self.qr = None;
+        self.page = 0;
+        self.reset_copy();
+        // The list is refilled, not rebuilt: its own input is still running.
+        self.fill_list();
+        self.sync_detail();
+        self.set_status("순서를 바꿨습니다.", TONE_MUTED);
+        unsafe {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+        Ok(())
     }
     fn build_edit(&mut self) {
         let title = self.font_of(|t| t.title());
@@ -2476,6 +2558,7 @@ impl App {
         cancel_input();
         self.away_since = None;
         self.selected = None;
+        self.search.zeroize();
         self.status_tone = TONE_MUTED;
         self.editing = None;
         self.copy_until = None;
@@ -3037,6 +3120,8 @@ impl App {
             (1, Screen::Pair | Screen::LostKey | Screen::KeyRemove | Screen::Fetched) => SUBMIT,
             #[cfg(feature = "security-key")]
             (2, Screen::Pair | Screen::LostKey | Screen::KeyRemove | Screen::Review) => BACK,
+            // Esc clears a search first; with none, it locks.
+            (2, Screen::Vault) if !self.search.is_empty() => SEARCH,
             (2, Screen::Vault) => LOCK,
             (2, Screen::Login | Screen::Create | Screen::Restore) if self.handle(BACK) != 0 => BACK,
             (1 | 2, _) => return Ok(()),
@@ -3060,6 +3145,24 @@ impl App {
             self.refresh_key_note();
             return Ok(());
         }
+        // The search typed, or cleared by Esc: the list follows it at once.
+        // The box itself is never rebuilt, so the IME keeps composing.
+        if id == SEARCH && matches!(notify, 0 | 0x300) {
+            if notify == 0 {
+                self.search.zeroize();
+                unsafe {
+                    SetWindowTextW(self.handle(SEARCH), wide("").as_ptr());
+                }
+            } else {
+                self.search = self.read(SEARCH)?;
+            }
+            self.fill_list();
+            self.sync_detail();
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+            return Ok(());
+        }
         // The kind typed: the editor's shape follows it.
         if notify == 0x300 && id == KIND {
             self.edit_shape();
@@ -3079,7 +3182,9 @@ impl App {
         }
         if id == LIST && notify == 1 {
             let i = unsafe { SendMessageW(self.handle(LIST), 0x188, 0, 0) };
-            self.selected = if i >= 0 { Some(i as usize) } else { None };
+            self.selected = usize::try_from(i)
+                .ok()
+                .and_then(|row| self.rows.get(row).copied());
             self.reveal_until = None;
             self.qr = None;
             self.page = 0;
@@ -3414,6 +3519,7 @@ impl App {
                     | OTP_COPY
                     | OTP_SECRET_COPY
                     | OTP_QR
+                    | SEARCH
                     | AUTO_LOCK..=AUTO_LOCK_LAST
             ),
             Screen::Edit => matches!(
@@ -3987,10 +4093,12 @@ impl App {
                 let empty = self.session.as_ref().is_none_or(|s| s.entries.is_empty());
                 let message = tr(if empty {
                     "아직 저장된 항목이 없습니다.\n'+ 새 항목'으로 첫 비밀정보를 추가하세요."
+                } else if !self.search.is_empty() && self.rows.is_empty() {
+                    "검색과 맞는 항목이 없습니다."
                 } else {
-                    "왼쪽 목록에서 항목을 선택하세요."
+                    "왼쪽 목록에서 항목을 선택하세요.\n순서는 항목을 끌어 놓거나 Alt+↑/↓로 바꿉니다."
                 });
-                let r = self.r(CARD_X, 320, CARD_W, 60);
+                let r = self.r(CARD_X, 320, CARD_W, 80);
                 theme::text(
                     dc,
                     message,
@@ -6087,6 +6195,18 @@ fn copy_value(_: Hwnd, text: &str) -> crypto::Result<u32> {
 thread_local! {
     static COPIED: RefCell<Option<Zeroizing<String>>> = const { RefCell::new(None) };
 }
+/// Whether the vault list shows `e` for the search `query`: its name, or
+/// its kind as stored or as shown, holds the query, ignoring case. An empty
+/// query shows every entry. The lowercase copies are wiped.
+fn matches_search(e: &Entry, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let query = Zeroizing::new(query.to_lowercase());
+    [&*e.title, &*e.kind, tr(&e.kind)]
+        .iter()
+        .any(|text| Zeroizing::new(text.to_lowercase()).contains(query.as_str()))
+}
 /// Whether pasted UTF-16 text starts like an otpauth URI.
 fn is_otp_uri(data: &[u16]) -> bool {
     let head: String = char::decode_utf16(data.iter().copied().take(16))
@@ -6102,13 +6222,117 @@ fn take_notice(bit: u8) -> bool {
         set
     })
 }
+thread_local! {
+    /// A press on a vault list row: the row, where it began and whether it
+    /// became a drag (see list_proc).
+    static DRAG: Cell<Option<(usize, isize, bool)>> = const { Cell::new(None) };
+}
 /// The entry list ignores everything other programs send it, so they cannot
-/// move the selection behind the user's back.
+/// move the selection behind the user's back. Its own input reorders it: a
+/// row dragged and dropped, or Alt+Up/Down, moves the entry and saves once
+/// (App::reorder). Input reaches it only while the app is in front (see
+/// accept_queued).
 unsafe extern "system" fn list_proc(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
     if from_other_thread() {
         return 0;
     }
-    unsafe { CallWindowProcW(LIST_PROC.get().copied(), h, m, w, l) }
+    let original = LIST_PROC.get().copied();
+    // The row nearest a point (LB_ITEMFROMPOINT), and whether it is on it.
+    let row_at = |l: isize| unsafe {
+        let r = SendMessageW(h, 0x1a9, 0, l);
+        ((r & 0xffff) as usize, (r >> 16) & 0xffff == 0)
+    };
+    let select = |row: usize| unsafe {
+        SendMessageW(h, 0x186, row, 0); // LB_SETCURSEL
+    };
+    match m {
+        // WM_LBUTTONDOWN: the list selects the row; a drag may follow.
+        0x201 => {
+            let result = unsafe { CallWindowProcW(original, h, m, w, l) };
+            let (row, on) = row_at(l);
+            DRAG.with(|d| d.set(on.then_some((row, l, false))));
+            return result;
+        }
+        // WM_MOUSEMOVE with the button down: past the drag distance it is a
+        // drag, which the selection follows to show where the row goes.
+        0x200 if w & 1 != 0 => {
+            if let Some((from, start, mut dragging)) = DRAG.with(Cell::get) {
+                let y = (l >> 16) as i16 as i32;
+                let dy = (y - (start >> 16) as i16 as i32).abs();
+                // SM_CYDRAG
+                if !dragging && dy >= unsafe { GetSystemMetrics(69) }.max(4) {
+                    dragging = can_reorder();
+                    DRAG.with(|d| d.set(dragging.then_some((from, start, true))));
+                }
+                if dragging {
+                    let mut r = Rect::default();
+                    unsafe {
+                        GetClientRect(h, &mut r);
+                        // Past an edge the list scrolls a row (LB_SETTOPINDEX).
+                        let top = SendMessageW(h, 0x18e, 0, 0); // LB_GETTOPINDEX
+                        if y < 0 && top > 0 {
+                            SendMessageW(h, 0x197, (top - 1) as usize, 0);
+                        } else if y > r.bottom {
+                            SendMessageW(h, 0x197, (top + 1) as usize, 0);
+                        }
+                    }
+                    select(row_at(l).0);
+                    return 0;
+                }
+            }
+        }
+        // WM_LBUTTONUP: a drop moves the entry where the selection shows.
+        0x202 => {
+            if let Some((from, start, true)) = DRAG.with(Cell::take) {
+                let to = row_at(l).0;
+                select(from);
+                unsafe { CallWindowProcW(original, h, m, w, start) };
+                if to != from {
+                    reorder_from_list(h, from, to);
+                }
+                return 0;
+            }
+            DRAG.with(|d| d.set(None));
+        }
+        // WM_CAPTURECHANGED: a drag cut short moves nothing.
+        0x215 => {
+            if let Some((from, _, true)) = DRAG.with(Cell::take) {
+                select(from);
+            }
+        }
+        // Alt+Up/Down (WM_SYSKEYDOWN): the selected entry one place up or down.
+        0x104 if matches!(w, 0x26 | 0x28) => {
+            let row = unsafe { SendMessageW(h, 0x188, 0, 0) }; // LB_GETCURSEL
+            let count = unsafe { SendMessageW(h, 0x18b, 0, 0) }; // LB_GETCOUNT
+            let to = if w == 0x26 { row - 1 } else { row + 1 };
+            if row >= 0 && to >= 0 && to < count {
+                reorder_from_list(h, row as usize, to as usize);
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    unsafe { CallWindowProcW(original, h, m, w, l) }
+}
+/// Whether the vault list may be reordered now: not while a search
+/// filters it.
+fn can_reorder() -> bool {
+    APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|a| a.search.is_empty()))
+            .unwrap_or(false)
+    })
+}
+/// App::reorder for the list's own input; a refusal goes to the status line.
+fn reorder_from_list(list: Hwnd, from: usize, to: usize) {
+    let result = APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut b) => b.as_mut().map_or(Ok(()), |a| a.reorder(from, to)),
+        Err(_) => Ok(()),
+    });
+    if let Err(e) = result {
+        report(unsafe { GetParent(list) }, e);
+    }
 }
 unsafe extern "system" fn edit_proc(h: Hwnd, m: u32, w: usize, l: isize) -> isize {
     // Only this UI thread drives the inputs. Anything sent from another
@@ -6969,6 +7193,26 @@ fn enter_on_button(h: Hwnd, msg: &Msg) -> bool {
     }
     true
 }
+/// Ctrl+F on the vault list: the search box, its text selected.
+fn ctrl_f(msg: &Msg) -> bool {
+    if msg.message != 0x100 || msg.wparam != 0x46 || unsafe { GetKeyState(0x11) } >= 0 {
+        return false;
+    }
+    let search = APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|b| b.as_ref().map(|a| a.handle(SEARCH)))
+            .unwrap_or(0)
+    });
+    if search == 0 {
+        return false;
+    }
+    unsafe {
+        SetFocus(search);
+        SendMessageW(search, 0xb1, 0, -1); // EM_SETSEL
+    }
+    true
+}
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
     let self_check = std::env::args_os().any(|v| v == "--self-check");
@@ -7138,7 +7382,7 @@ fn main() {
                     }
                 });
             }
-            if enter_on_button(h, &msg) {
+            if enter_on_button(h, &msg) || ctrl_f(&msg) {
                 continue;
             }
             if IsDialogMessageW(h, &mut msg) == 0 {
@@ -9371,6 +9615,101 @@ mod tests {
     fn style_visible(h: Hwnd) -> bool {
         unsafe { GetWindowLongPtrW(h, -16) & 0x1000_0000 != 0 }
     }
+    /// The search box filters the list by name or kind, ignoring case, and
+    /// each row stands for its entry; a rebuild keeps the search and Esc
+    /// clears it before it locks. Alt+Up/Down moves the selected entry and
+    /// saves, and no reorder is taken while a search filters the list.
+    #[test]
+    fn search_filters_the_list_and_alt_arrows_reorder_it() {
+        let _korean = KoreanAfter::hold();
+        i18n::set_english(false);
+        let dir = test_dir("search-order");
+        let mut session = synthetic_session(&dir, "synthetic search password");
+        for (title, kind) in [
+            ("Mail", "비밀번호"),
+            ("Bank", "니모닉"),
+            ("mailbox", "API 키"),
+        ] {
+            let e = Entry::new(title.into(), kind.into(), "x".into(), String::new()).unwrap();
+            session.put(None, e).unwrap();
+        }
+        let titles = |a: &App| -> Vec<String> {
+            let s = a.session.as_ref().unwrap();
+            s.entries.iter().map(|e| e.title.to_string()).collect()
+        };
+        unsafe {
+            SetProcessDPIAware();
+            let h = create_window(GetModuleHandleW(null()), &wide("STATIC"));
+            assert_ne!(SetWindowDisplayAffinity(h, 0x11), 0);
+            WINDOW_GONE.with(|p| p.set(false));
+            let mut app = App::new(h);
+            app.session = Some(session);
+            app.screen = Screen::Vault;
+            app.build();
+            let rows = |a: &App| SendMessageW(a.handle(LIST), 0x18b, 0, 0); // LB_GETCOUNT
+            let search = |a: &mut App, text: &str| {
+                SetWindowTextW(a.handle(SEARCH), wide(text).as_ptr());
+                a.command(SEARCH, 0x300).unwrap();
+            };
+            search(&mut app, "MAIL");
+            assert_eq!((app.rows.clone(), rows(&app)), (vec![0, 2], 2));
+            SendMessageW(app.handle(LIST), 0x186, 1, 0);
+            app.command(LIST, 1).unwrap();
+            assert_eq!(app.selected, Some(2));
+            // By kind; the hidden selection goes.
+            search(&mut app, "니모닉");
+            assert_eq!((app.rows.clone(), app.selected), (vec![1], None));
+            assert_eq!(app.reorder(0, 1), Err(SEARCH_NO_ORDER));
+            app.build();
+            assert_eq!(
+                (rows(&app), app.read(SEARCH).unwrap().as_str()),
+                (1, "니모닉")
+            );
+            app.command(2, 0).unwrap();
+            assert!(app.screen == Screen::Vault && rows(&app) == 3);
+            assert!(app.search.is_empty() && app.read(SEARCH).unwrap().is_empty());
+
+            // Alt+Down, then Alt+Up past the top (nothing).
+            app.selected = Some(0);
+            app.build();
+            APP.with(|cell| *cell.borrow_mut() = Some(app));
+            let list = with_app(|a| a.handle(LIST));
+            SendMessageW(list, 0x104, 0x28, 0);
+            with_app(|a| {
+                assert_eq!(titles(a), ["Bank", "Mail", "mailbox"]);
+                assert_eq!(a.selected, Some(1));
+                assert_eq!(SendMessageW(a.handle(LIST), 0x188, 0, 0), 1);
+                assert_eq!(*a.status, "순서를 바꿨습니다.");
+                a.selected = Some(0);
+                a.fill_list();
+            });
+            SendMessageW(list, 0x104, 0x26, 0);
+            with_app(|a| assert_eq!(titles(a), ["Bank", "Mail", "mailbox"]));
+            // The order is in the file.
+            drop(with_app(|a| a.session.take()));
+            let reopened = Session::unlock(
+                &dir.join("vault.goyo"),
+                &dir.join("vault.goyokey"),
+                "synthetic search password",
+            )
+            .unwrap();
+            let names: Vec<String> = reopened
+                .entries
+                .iter()
+                .map(|e| e.title.to_string())
+                .collect();
+            assert_eq!(names, ["Bank", "Mail", "mailbox"]);
+            drop(reopened);
+
+            APP.with(|cell| {
+                cell.borrow_mut().take();
+            });
+            DestroyWindow(h);
+            WINDOW_GONE.with(|p| p.set(false));
+            PENDING_EVENTS.with(|p| p.set(0));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     /// An entry with an OTP secret: the code and its countdown are painted
     /// (never put into a control); [복사] copies the code with the usual
     /// expiry; [시크릿 복사] needs 복사 허용 like the password; the secret
@@ -11525,6 +11864,7 @@ mod tests {
             OTP_COPY,
             OTP_SECRET_COPY,
             OTP_QR,
+            SEARCH,
         ];
         let edit = [
             TITLE,

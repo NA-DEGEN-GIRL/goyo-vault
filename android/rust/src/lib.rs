@@ -797,3 +797,25 @@ pub extern "system" fn Java_app_goyovault_Native_delete<'l>(
         })
     })
 }
+
+/// `move(session, from, to)`: moves entry `from` to place `to` of the list
+/// (the vault file's order) and saves once.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_goyovault_Native_move<'l>(
+    mut env: JNIEnv<'l>,
+    _this: JObject<'l>,
+    session: jlong,
+    from: jint,
+    to: jint,
+) {
+    run(&mut env, (), |_| {
+        let from = usize::try_from(from).map_err(|_| "항목이 없습니다.")?;
+        let to = usize::try_from(to).map_err(|_| "항목이 없습니다.")?;
+        with_session(session, |s| {
+            if from >= s.entries.len() || to >= s.entries.len() {
+                return Err("항목이 없습니다.".to_owned());
+            }
+            s.move_entry(from, to).map_err(text)
+        })
+    })
+}

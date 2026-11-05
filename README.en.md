@@ -128,6 +128,9 @@ Press **+ New entry**, fill in name, type, secret and note, then press **Save en
 
 Pick an entry in the list to see it on the right.
 
+- **Search:** typing in the search box above the list (Ctrl+F) keeps only the entries whose name or kind holds the text, ignoring case. Esc clears the search. What you type is never saved.
+- **Reorder:** drag an entry, or select it and press Alt+Up/Down; the new order is saved once. The order cannot change while searching. The order is kept in the vault file and synced, but another device that already has the same entries keeps its own order when it merges.
+
 - **Show 15 s** reveals the secret and the note for 15 seconds. Press it again to hide them at once. An entry of the kind **Mnemonic** shows its words numbered, 8 to a row (12 words as 8+4, 24 words in three rows). The stored text stays as it is; long words get a smaller font, and more than 24 words go on to further pages.
 - **Copy:** turn on **Allow copy**, then press **Copy**. The permission turns itself off after 30 seconds or after one copy.
 - A copied value is **wiped from the clipboard after 15 seconds** and is kept out of Win+V clipboard history and cloud clipboard sync.

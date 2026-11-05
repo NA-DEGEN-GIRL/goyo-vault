@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "goyo-vault"
-version = "0.12.1"
+version = "0.12.2"
 dependencies = [
  "argon2",
  "chacha20",

@@ -591,9 +591,19 @@ pub const EN: &[(&str, &str)] = &[
     ),
     ("올바르지 않은 파일 경로", "Invalid file path"),
     (
-        "왼쪽 목록에서 항목을 선택하세요.",
-        "Select an entry from the list on the left.",
+        "왼쪽 목록에서 항목을 선택하세요.\n순서는 항목을 끌어 놓거나 Alt+↑/↓로 바꿉니다.",
+        "Select an entry from the list on the left.\nDrag an entry, or press Alt+↑/↓, to change the order.",
     ),
+    ("이름 검색 · Ctrl+F", "Search names · Ctrl+F"),
+    (
+        "검색 중에는 순서를 바꿀 수 없습니다. Esc로 검색을 지우세요.",
+        "The order cannot change while searching. Press Esc to clear the search.",
+    ),
+    (
+        "검색과 맞는 항목이 없습니다.",
+        "No entry matches the search.",
+    ),
+    ("순서를 바꿨습니다.", "Order changed."),
     (
         "원격/공유 세션에서는 금고를 열 수 없습니다.",
         "A vault cannot be opened in a remote or shared session.",

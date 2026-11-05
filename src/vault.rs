@@ -2548,6 +2548,32 @@ impl Session {
         self.after_edit();
         Ok(())
     }
+    /// Moves entry `from` to place `to` of the list, the order the file
+    /// keeps, and saves once. IDs and texts stay: a merge keeps this PC's
+    /// order first (see merge), so only the order changes, and it is
+    /// uploaded like any edit. A failed save restores the order.
+    pub fn move_entry(&mut self, from: usize, to: usize) -> Result<()> {
+        #[cfg(feature = "security-key")]
+        self.edit_held()?;
+        if from >= self.entries.len() || to >= self.entries.len() {
+            return Err("항목 선택 오류");
+        }
+        if from == to {
+            return Ok(());
+        }
+        let previous = self.generation;
+        self.generation = previous.checked_add(1).ok_or(TOMBSTONE_LIMIT)?;
+        let moved = self.entries.remove(from);
+        self.entries.insert(to, moved);
+        if let Err(e) = self.save() {
+            let moved = self.entries.remove(to);
+            self.entries.insert(from, moved);
+            self.generation = previous;
+            return Err(e);
+        }
+        self.after_edit();
+        Ok(())
+    }
     /// A random ID that is not zero, live or a tombstone.
     fn fresh_id(&self) -> Result<EntryId> {
         loop {
@@ -4287,6 +4313,29 @@ mod workflow_tests {
         let reopened = bare(s.path.clone(), [1; 16], [2; 32]);
         assert_eq!(snapshot(&reopened), snapshot(&s));
         assert_eq!(&fs::read(&s.path).unwrap()[..8], DATA_MAGIC_V2);
+        // A move keeps IDs and texts, counts once and is in the file; a
+        // failed save puts the order back.
+        s.put(None, entry("three")).unwrap();
+        let order = |s: &Session| -> Vec<EntryId> { s.entries.iter().map(|e| e.id).collect() };
+        let (a, b) = (s.entry_id(0).unwrap(), s.entry_id(1).unwrap());
+        s.move_entry(1, 0).unwrap();
+        assert_eq!(order(&s), [b, a]);
+        assert_eq!((s.tombstones.len(), s.generation), (2, 5));
+        assert_eq!(
+            snapshot(&bare(s.path.clone(), [1; 16], [2; 32])),
+            snapshot(&s)
+        );
+        s.move_entry(0, 0).unwrap();
+        assert_eq!(s.generation, 5);
+        assert_eq!(s.move_entry(0, 2).err(), Some("항목 선택 오류"));
+        let before = snapshot(&s);
+        s.path = t.file("missing-folder").join("failed.goyo");
+        assert!(s.move_entry(0, 1).is_err());
+        assert_eq!(snapshot(&s), before);
+        s.path = t.file("vault.goyo");
+        s.move_entry(0, 1).unwrap();
+        assert_eq!(order(&s), [a, b]);
+        s.delete(1).unwrap();
         // Two entries that replaced the same one: no single successor.
         let mut twin = s.entries[0].clone();
         twin.id = [3; 16];

@@ -1,7 +1,9 @@
 package app.goyovault
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,7 +15,9 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -43,16 +47,23 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import androidx.compose.ui.zIndex
 
 /** Dialogs are windows of their own: FLAG_SECURE on them too. */
 val secureDialog = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
@@ -148,6 +159,8 @@ private fun AskDialog() {
 @Composable
 private fun EntryList(activity: MainActivity) {
     BackHandler { activity.lockNow("잠갔습니다.") }
+    // Back leaves the reorder mode first.
+    BackHandler(enabled = AppState.ordering) { AppState.ordering = false }
     val readOnly = AppState.readOnly()
     val context = LocalContext.current
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -170,9 +183,40 @@ private fun EntryList(activity: MainActivity) {
             status and Native.STATUS_TAKE != 0 -> TakeBanner(activity)
         }
         HorizontalDivider()
+        // The search lives only here, in memory: leaving the list clears it.
+        val query = rememberTextFieldState()
+        DisposableEffect(Unit) { onDispose { query.clearText() } }
+        val ordering = AppState.ordering && !readOnly
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                state = query,
+                label = { Text("이름 검색") },
+                enabled = !ordering,
+                lineLimits = TextFieldLineLimits.SingleLine,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false),
+                modifier = Modifier.weight(1f),
+            )
+            // No reorder while a search filters the list: its rows are not the file's order.
+            if (!readOnly && AppState.rows.size > 1) {
+                OutlinedButton(
+                    enabled = query.text.isEmpty(),
+                    onClick = { AppState.ordering = !AppState.ordering },
+                ) { Text(if (ordering) "완료" else "순서") }
+            }
+        }
         if (AppState.rows.isEmpty()) Text("항목이 없습니다.")
+        if (ordering) {
+            Text("≡를 끌어 놓거나 위로·아래로를 누르세요. 놓을 때 한 번 저장합니다.", style = MaterialTheme.typography.bodySmall)
+            OrderList(context)
+            return@Column
+        }
+        val q = query.text.toString().lowercase()
+        val shown = AppState.rows.withIndex().filter {
+            q.isEmpty() || it.value.title.lowercase().contains(q) || it.value.kind.lowercase().contains(q)
+        }
+        if (AppState.rows.isNotEmpty() && shown.isEmpty()) Text("검색과 맞는 항목이 없습니다.")
         LazyColumn {
-            itemsIndexed(AppState.rows) { i, row ->
+            items(shown, key = { it.index }) { (i, row) ->
                 Column(
                     Modifier.fillMaxWidth().clickable { AppState.screen = Screen.Detail(i) }.padding(vertical = 12.dp),
                 ) {
@@ -181,6 +225,98 @@ private fun EntryList(activity: MainActivity) {
                 }
                 HorizontalDivider()
             }
+        }
+    }
+}
+
+/** Saves a move of entry `from` to place `to`; the list is read again after it. */
+private fun moveEntry(context: android.content.Context, from: Int, to: Int) {
+    if (from == to) return
+    val session = AppState.session
+    AppState.work("저장 중…", { Native.move(session, from, to) }) {
+        AppState.reload()
+        Sync.afterSave(context)
+    }
+}
+
+/**
+ * The list in its reorder mode: each row is dragged by its ≡ handle (the
+ * rows make way while it moves; the drop saves once) or moved a place by
+ * 위로 / 아래로.
+ */
+@Composable
+private fun OrderList(context: android.content.Context) {
+    val rows = AppState.rows
+    // Entry indices in the order shown; a drag rearranges them, the drop saves.
+    val order = remember(rows) { mutableStateListOf<Int>().apply { addAll(rows.indices) } }
+    var dragged by remember { mutableStateOf<Int?>(null) }
+    var offset by remember { mutableFloatStateOf(0f) }
+    val listState = rememberLazyListState()
+    LazyColumn(state = listState) {
+        itemsIndexed(order, key = { _, entry -> entry }) { place, entry ->
+            val row = rows.getOrNull(entry) ?: return@itemsIndexed
+            val moving = dragged == entry
+            Row(
+                Modifier.fillMaxWidth()
+                    .zIndex(if (moving) 1f else 0f)
+                    .graphicsLayer { translationY = if (moving) offset else 0f }
+                    .background(MaterialTheme.colorScheme.background)
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "≡",
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier
+                        .semantics { contentDescription = "끌어서 순서 바꾸기" }
+                        .pointerInput(entry, rows) {
+                            detectDragGestures(
+                                onDragStart = {
+                                    dragged = entry
+                                    offset = 0f
+                                },
+                                onDrag = { change, amount ->
+                                    change.consume()
+                                    offset += amount.y
+                                    val items = listState.layoutInfo.visibleItemsInfo
+                                    val self = items.firstOrNull { it.key == entry } ?: return@detectDragGestures
+                                    val middle = self.offset + offset + self.size / 2f
+                                    val target = items.firstOrNull {
+                                        it.key != entry && middle >= it.offset && middle < it.offset + it.size
+                                    } ?: return@detectDragGestures
+                                    val to = order.indexOf(target.key as Int)
+                                    order.remove(entry)
+                                    order.add(to, entry)
+                                    offset += self.offset - target.offset
+                                },
+                                onDragEnd = {
+                                    dragged = null
+                                    offset = 0f
+                                    moveEntry(context, entry, order.indexOf(entry))
+                                },
+                                onDragCancel = {
+                                    dragged = null
+                                    offset = 0f
+                                    order.clear()
+                                    order.addAll(rows.indices)
+                                },
+                            )
+                        }
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(row.title, style = MaterialTheme.typography.titleMedium)
+                    if (row.kind.isNotEmpty()) Text(row.kind, style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(enabled = dragged == null && place > 0, onClick = { moveEntry(context, entry, place - 1) }) {
+                    Text("위로")
+                }
+                TextButton(
+                    enabled = dragged == null && place < order.size - 1,
+                    onClick = { moveEntry(context, entry, place + 1) },
+                ) { Text("아래로") }
+            }
+            HorizontalDivider()
         }
     }
 }

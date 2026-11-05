@@ -62,6 +62,8 @@ object AppState {
     var screen: Screen by mutableStateOf(Screen.Home)
     var home: Home by mutableStateOf(Home.Welcome)
     var rows: List<Row> by mutableStateOf(emptyList())
+    /** The list shows its reorder handles (kept while a move saves). */
+    var ordering: Boolean by mutableStateOf(false)
     var status: Int by mutableStateOf(0)
     /** What runs now ("YubiKey를 대거나 꽂으세요", ...); null when idle. */
     var busy: String? by mutableStateOf(null)
@@ -157,6 +159,7 @@ object AppState {
         Sync.stopLoop()
         session = 0L
         rows = emptyList()
+        ordering = false
         status = 0
         busy = null
         if (screen != Screen.Home && screen != Screen.ServerImport && screen != Screen.Create) {

@@ -2156,9 +2156,9 @@ ROWS = [
      '        if self.qr.is_some_and(|(_, t)| now >= t + QR_SHOWN) {\n            self.hide_qr();',
      [OTP_UI]),
     ('OTP-5 the QR panel goes on another entry', 14, 'both', 'bin', MAIN,
-     '            self.selected = if i >= 0 { Some(i as usize) } else { None };\n'
+     '                .and_then(|row| self.rows.get(row).copied());\n'
      '            self.reveal_until = None;\n            self.qr = None;',
-     '            self.selected = if i >= 0 { Some(i as usize) } else { None };\n'
+     '                .and_then(|row| self.rows.get(row).copied());\n'
      '            self.reveal_until = None;',
      [OTP_UI]),
     ('OTP-5 the QR panel goes when another app comes in front', 14, 'both', 'bin', MAIN,
